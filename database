@@ -1,0 +1,393 @@
+"""Trading Journal Dashboard — Flask + raw sqlite3 + Jinja2 (single file).
+
+Run:
+    pip install flask
+    python app.py            # http://127.0.0.1:5000
+    python app.py seed       # load sample trades first (optional)
+"""
+import os
+import random
+import sqlite3
+import sys
+from datetime import date, timedelta
+
+from flask import Flask, g, redirect, render_template, request, url_for, abort
+from jinja2 import DictLoader
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal.db")
+EMOTIONS = ["Calm", "Confident", "FOMO", "Revenge", "Fearful", "Bored"]
+
+app = Flask(__name__)
+
+# ---------------------------------------------------------------- database
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    lots REAL,
+    entry REAL,
+    exit REAL,
+    stop_loss REAL,
+    risk REAL,
+    pnl REAL NOT NULL,
+    setup TEXT,
+    emotion TEXT,
+    followed_plan INTEGER NOT NULL DEFAULT 1,
+    notes TEXT
+);
+"""
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as con:
+        con.executescript(SCHEMA)
+
+
+# ---------------------------------------------------------------- analytics
+def compute_stats(rows):
+    pnls = [r["pnl"] for r in rows]
+    n = len(pnls)
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    gross_win, gross_loss = sum(wins), -sum(losses)
+
+    equity, running, peak, max_dd = [], 0.0, 0.0, 0.0
+    for p in pnls:
+        running += p
+        peak = max(peak, running)
+        max_dd = max(max_dd, peak - running)
+        equity.append(round(running, 2))
+
+    r_multiples = [r["pnl"] / r["risk"] for r in rows if r["risk"]]
+    return {
+        "n": n,
+        "total": sum(pnls),
+        "win_rate": (len(wins) / n * 100) if n else 0,
+        "avg_win": (gross_win / len(wins)) if wins else 0,
+        "avg_loss": (-gross_loss / len(losses)) if losses else 0,
+        "profit_factor": (gross_win / gross_loss) if gross_loss else None,
+        "expectancy": (sum(pnls) / n) if n else 0,
+        "best": max(pnls) if pnls else 0,
+        "worst": min(pnls) if pnls else 0,
+        "max_dd": max_dd,
+        "avg_r": (sum(r_multiples) / len(r_multiples)) if r_multiples else None,
+        "equity": equity,
+        "labels": [r["trade_date"] for r in rows],
+    }
+
+
+def breakdown(db, column):
+    assert column in {"pair", "setup", "emotion", "followed_plan"}
+    label = (
+        "CASE followed_plan WHEN 1 THEN 'Followed plan' ELSE 'Broke plan' END"
+        if column == "followed_plan"
+        else f"COALESCE(NULLIF({column}, ''), '—')"
+    )
+    return db.execute(
+        f"""SELECT {label} AS label, COUNT(*) AS n, SUM(pnl) AS pnl,
+                   AVG(pnl > 0) * 100 AS win_rate
+            FROM trades GROUP BY label ORDER BY pnl DESC"""
+    ).fetchall()
+
+
+@app.template_filter("money")
+def money(v):
+    return "—" if v is None else f"{v:+,.2f}"
+
+
+@app.template_filter("sign")
+def sign(v):
+    return "pos" if v and v > 0 else "neg" if v and v < 0 else ""
+
+
+# ---------------------------------------------------------------- routes
+@app.route("/")
+def dashboard():
+    db = get_db()
+    rows = db.execute("SELECT * FROM trades ORDER BY trade_date, id").fetchall()
+    recent = db.execute(
+        "SELECT * FROM trades ORDER BY trade_date DESC, id DESC LIMIT 5"
+    ).fetchall()
+    return render_template(
+        "dashboard.html",
+        s=compute_stats(rows),
+        recent=recent,
+        by_pair=breakdown(db, "pair"),
+        by_setup=breakdown(db, "setup"),
+        by_emotion=breakdown(db, "emotion"),
+        by_plan=breakdown(db, "followed_plan"),
+    )
+
+
+@app.route("/trades")
+def trades():
+    pair = request.args.get("pair", "").strip().upper()
+    db = get_db()
+    if pair:
+        rows = db.execute(
+            "SELECT * FROM trades WHERE pair = ? ORDER BY trade_date DESC, id DESC",
+            (pair,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM trades ORDER BY trade_date DESC, id DESC"
+        ).fetchall()
+    pairs = [r[0] for r in db.execute("SELECT DISTINCT pair FROM trades ORDER BY pair")]
+    return render_template("trades.html", rows=rows, pairs=pairs, current=pair)
+
+
+def _num(name, required=False):
+    raw = request.form.get(name, "").strip()
+    if not raw:
+        if required:
+            raise ValueError(f"{name} is required")
+        return None
+    return float(raw)
+
+
+def _read_form():
+    return (
+        request.form["trade_date"],
+        request.form["pair"].strip().upper(),
+        request.form["direction"],
+        _num("lots"),
+        _num("entry"),
+        _num("exit"),
+        _num("stop_loss"),
+        _num("risk"),
+        _num("pnl", required=True),
+        request.form.get("setup", "").strip(),
+        request.form.get("emotion", ""),
+        1 if request.form.get("followed_plan") else 0,
+        request.form.get("notes", "").strip(),
+    )
+
+
+FIELDS = (
+    "trade_date, pair, direction, lots, entry, exit, stop_loss, risk, pnl, "
+    "setup, emotion, followed_plan, notes"
+)
+
+
+@app.route("/trades/new", methods=["GET", "POST"])
+def new_trade():
+    error = None
+    if request.method == "POST":
+        try:
+            db = get_db()
+            db.execute(
+                f"INSERT INTO trades ({FIELDS}) VALUES ({','.join('?' * 13)})",
+                _read_form(),
+            )
+            db.commit()
+            return redirect(url_for("trades"))
+        except ValueError as e:
+            error = f"Invalid input: {e}"
+    return render_template(
+        "form.html",
+        t={"trade_date": date.today().isoformat(), "followed_plan": 1},
+        emotions=EMOTIONS,
+        error=error,
+        title="New trade",
+    )
+
+
+@app.route("/trades/<int:trade_id>/edit", methods=["GET", "POST"])
+def edit_trade(trade_id):
+    db = get_db()
+    t = db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    if t is None:
+        abort(404)
+    error = None
+    if request.method == "POST":
+        try:
+            sets = ", ".join(f"{f.strip()} = ?" for f in FIELDS.split(","))
+            db.execute(f"UPDATE trades SET {sets} WHERE id = ?", _read_form() + (trade_id,))
+            db.commit()
+            return redirect(url_for("trades"))
+        except ValueError as e:
+            error = f"Invalid input: {e}"
+    return render_template("form.html", t=t, emotions=EMOTIONS, error=error, title="Edit trade")
+
+
+@app.route("/trades/<int:trade_id>/delete", methods=["POST"])
+def delete_trade(trade_id):
+    db = get_db()
+    db.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
+    db.commit()
+    return redirect(url_for("trades"))
+
+
+# ---------------------------------------------------------------- templates
+TEMPLATES = {
+    "base.html": """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading Journal</title>
+<style>
+:root{--bg:#0f1318;--card:#171d25;--line:#242c37;--text:#e6e9ee;--mute:#8b95a5;--pos:#2ecc8f;--neg:#ff5d6c;--accent:#5b9dff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+nav{display:flex;gap:18px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg)}
+nav a{color:var(--mute);text-decoration:none}nav a:hover,nav a.on{color:var(--text)}
+nav .brand{color:var(--text);font-weight:700;margin-right:auto}
+main{max-width:1100px;margin:0 auto;padding:20px}
+h1{font-size:22px;margin:0 0 16px}h2{font-size:15px;margin:0 0 10px;color:var(--mute);font-weight:600}
+.grid{display:grid;gap:14px}.kpis{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.two{grid-template-columns:repeat(auto-fit,minmax(320px,1fr));margin-top:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.kpi .v{font-size:22px;font-weight:700}.kpi .l{color:var(--mute);font-size:12px}
+.pos{color:var(--pos)}.neg{color:var(--neg)}
+table{width:100%;border-collapse:collapse}th,td{padding:8px 6px;text-align:left;border-bottom:1px solid var(--line);font-size:14px}
+th{color:var(--mute);font-weight:600;font-size:12px}
+.scroll{overflow-x:auto}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;text-decoration:none;cursor:pointer;font:inherit}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}.btn.del{background:transparent;color:var(--neg);border:1px solid var(--line)}
+form.f{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+label{display:grid;gap:4px;color:var(--mute);font-size:12px}
+input,select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px;font:inherit;width:100%}
+.full{grid-column:1/-1}.chk{display:flex;gap:8px;align-items:center;color:var(--text);font-size:14px}.chk input{width:auto}
+.err{background:#3a1c22;color:var(--neg);padding:10px;border-radius:8px;margin-bottom:12px}
+.tag{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mute)}
+.bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px;flex-wrap:wrap}
+canvas{max-height:280px}
+</style></head><body>
+<nav><span class="brand">📈 Trading Journal</span>
+<a href="{{ url_for('dashboard') }}">Dashboard</a>
+<a href="{{ url_for('trades') }}">Trades</a>
+<a class="btn" href="{{ url_for('new_trade') }}">+ Trade</a></nav>
+<main>{% block body %}{% endblock %}</main>
+</body></html>""",
+    "dashboard.html": """{% extends "base.html" %}
+{% macro table(title, rows) %}
+<div class="card"><h2>{{ title }}</h2>
+{% if rows %}<table><tr><th></th><th>Trades</th><th>Win %</th><th>P&amp;L</th></tr>
+{% for r in rows %}<tr><td>{{ r.label }}</td><td>{{ r.n }}</td><td>{{ '%.0f' % r.win_rate }}%</td>
+<td class="{{ r.pnl|sign }}">{{ r.pnl|money }}</td></tr>{% endfor %}</table>
+{% else %}<p style="color:var(--mute)">No data yet.</p>{% endif %}</div>
+{% endmacro %}
+{% block body %}
+<h1>Dashboard</h1>
+<div class="grid kpis">
+ <div class="card kpi"><div class="v {{ s.total|sign }}">{{ s.total|money }}</div><div class="l">Net P&amp;L</div></div>
+ <div class="card kpi"><div class="v">{{ s.n }}</div><div class="l">Trades</div></div>
+ <div class="card kpi"><div class="v">{{ '%.1f' % s.win_rate }}%</div><div class="l">Win rate</div></div>
+ <div class="card kpi"><div class="v">{{ '%.2f' % s.profit_factor if s.profit_factor else '—' }}</div><div class="l">Profit factor</div></div>
+ <div class="card kpi"><div class="v {{ s.expectancy|sign }}">{{ s.expectancy|money }}</div><div class="l">Expectancy / trade</div></div>
+ <div class="card kpi"><div class="v">{{ '%.2fR' % s.avg_r if s.avg_r is not none else '—' }}</div><div class="l">Avg R</div></div>
+ <div class="card kpi"><div class="v pos">{{ s.avg_win|money }}</div><div class="l">Avg win</div></div>
+ <div class="card kpi"><div class="v neg">{{ s.avg_loss|money }}</div><div class="l">Avg loss</div></div>
+ <div class="card kpi"><div class="v neg">-{{ '%.2f' % s.max_dd }}</div><div class="l">Max drawdown</div></div>
+</div>
+<div class="card" style="margin-top:14px"><h2>Equity curve</h2><canvas id="eq"></canvas></div>
+<div class="grid two">
+ {{ table('By pair', by_pair) }}{{ table('By setup', by_setup) }}
+ {{ table('By emotion', by_emotion) }}{{ table('Discipline', by_plan) }}
+</div>
+<div class="card" style="margin-top:14px"><h2>Recent trades</h2><div class="scroll">
+<table><tr><th>Date</th><th>Pair</th><th>Side</th><th>Setup</th><th>P&amp;L</th></tr>
+{% for t in recent %}<tr><td>{{ t.trade_date }}</td><td>{{ t.pair }}</td><td>{{ t.direction }}</td>
+<td>{{ t.setup or '—' }}</td><td class="{{ t.pnl|sign }}">{{ t.pnl|money }}</td></tr>
+{% else %}<tr><td colspan="5" style="color:var(--mute)">No trades yet. Add your first one.</td></tr>{% endfor %}
+</table></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+new Chart(document.getElementById('eq'),{type:'line',
+ data:{labels:{{ s.labels|tojson }},datasets:[{data:{{ s.equity|tojson }},borderColor:'#5b9dff',
+ backgroundColor:'rgba(91,157,255,.12)',fill:true,tension:.25,pointRadius:2}]},
+ options:{plugins:{legend:{display:false}},scales:{x:{ticks:{color:'#8b95a5',maxTicksLimit:8},grid:{display:false}},
+ y:{ticks:{color:'#8b95a5'},grid:{color:'#242c37'}}}}});
+</script>
+{% endblock %}""",
+    "trades.html": """{% extends "base.html" %}
+{% block body %}
+<div class="bar"><h1 style="margin:0">Trades</h1>
+<form method="get"><select name="pair" onchange="this.form.submit()" style="width:auto">
+<option value="">All pairs</option>
+{% for p in pairs %}<option {{ 'selected' if p == current }}>{{ p }}</option>{% endfor %}</select></form></div>
+<div class="card scroll"><table>
+<tr><th>Date</th><th>Pair</th><th>Side</th><th>Lots</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Setup</th><th>Mood</th><th>Plan</th><th></th></tr>
+{% for t in rows %}
+<tr><td>{{ t.trade_date }}</td><td>{{ t.pair }}</td><td>{{ t.direction }}</td><td>{{ t.lots or '' }}</td>
+<td>{{ t.entry or '' }}</td><td>{{ t.exit or '' }}</td><td class="{{ t.pnl|sign }}">{{ t.pnl|money }}</td>
+<td>{{ t.setup or '' }}</td><td>{% if t.emotion %}<span class="tag">{{ t.emotion }}</span>{% endif %}</td>
+<td>{{ '✅' if t.followed_plan else '⚠️' }}</td>
+<td style="white-space:nowrap"><a class="btn ghost" href="{{ url_for('edit_trade', trade_id=t.id) }}">Edit</a>
+<form method="post" action="{{ url_for('delete_trade', trade_id=t.id) }}" style="display:inline"
+ onsubmit="return confirm('Delete this trade?')"><button class="btn del">Del</button></form></td></tr>
+{% if t.notes %}<tr><td></td><td colspan="10" style="color:var(--mute);font-size:13px">{{ t.notes }}</td></tr>{% endif %}
+{% else %}<tr><td colspan="11" style="color:var(--mute)">No trades found.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}""",
+    "form.html": """{% extends "base.html" %}
+{% block body %}
+<h1>{{ title }}</h1>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<form method="post" class="f card">
+ <label>Date<input type="date" name="trade_date" value="{{ t.trade_date }}" required></label>
+ <label>Pair<input name="pair" value="{{ t.pair or '' }}" placeholder="EURUSD" required></label>
+ <label>Direction<select name="direction">
+  {% for d in ['Buy','Sell'] %}<option {{ 'selected' if t.direction == d }}>{{ d }}</option>{% endfor %}</select></label>
+ <label>Lots<input name="lots" type="number" step="any" value="{{ t.lots if t.lots is not none }}"></label>
+ <label>Entry<input name="entry" type="number" step="any" value="{{ t.entry if t.entry is not none }}"></label>
+ <label>Exit<input name="exit" type="number" step="any" value="{{ t.exit if t.exit is not none }}"></label>
+ <label>Stop loss<input name="stop_loss" type="number" step="any" value="{{ t.stop_loss if t.stop_loss is not none }}"></label>
+ <label>Amount risked<input name="risk" type="number" step="any" value="{{ t.risk if t.risk is not none }}"></label>
+ <label>Result (P&amp;L)<input name="pnl" type="number" step="any" value="{{ t.pnl if t.pnl is not none }}" required></label>
+ <label>Setup<input name="setup" value="{{ t.setup or '' }}" placeholder="Breakout, Pullback…"></label>
+ <label>Emotion<select name="emotion"><option value="">—</option>
+  {% for e in emotions %}<option {{ 'selected' if t.emotion == e }}>{{ e }}</option>{% endfor %}</select></label>
+ <label class="chk" style="align-self:end"><input type="checkbox" name="followed_plan" {{ 'checked' if t.followed_plan }}> Followed my plan</label>
+ <label class="full">Notes<textarea name="notes" rows="4" placeholder="What did you see? What would you do differently?">{{ t.notes or '' }}</textarea></label>
+ <div class="full"><button class="btn">Save</button> <a class="btn ghost" href="{{ url_for('trades') }}">Cancel</a></div>
+</form>
+{% endblock %}""",
+}
+app.jinja_loader = DictLoader(TEMPLATES)
+
+
+# ---------------------------------------------------------------- sample data
+def seed():
+    init_db()
+    random.seed(7)
+    pairs = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "AUDUSD"]
+    setups = ["Breakout", "Pullback", "Range fade", "News"]
+    start = date.today() - timedelta(days=60)
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute("DELETE FROM trades")
+        for i in range(40):
+            win = random.random() < 0.52
+            risk = random.choice([25, 50, 50, 100])
+            pnl = round(risk * random.uniform(1.2, 2.5), 2) if win else round(-risk * random.uniform(0.6, 1.0), 2)
+            con.execute(
+                f"INSERT INTO trades ({FIELDS}) VALUES ({','.join('?' * 13)})",
+                ((start + timedelta(days=i * 1.5)).isoformat(), random.choice(pairs),
+                 random.choice(["Buy", "Sell"]), random.choice([0.1, 0.2, 0.5]),
+                 None, None, None, risk, pnl, random.choice(setups),
+                 random.choice(EMOTIONS), 1 if random.random() < 0.75 else 0, ""),
+            )
+    print("Seeded 40 sample trades.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "seed":
+        seed()
+    init_db()
+    app.run(debug=True)
